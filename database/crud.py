@@ -614,3 +614,127 @@ async def mark_emails_night_summarized(db: AsyncSession, email_ids: List[int]) -
     for email_log in res.scalars().all():
         email_log.night_summary_included = True
     await db.commit()
+
+
+async def get_important_emails(
+    db: AsyncSession,
+    target_date: Optional[date] = None,
+    limit: int = 10
+) -> List[EmailLog]:
+    """
+    Recupera los correos clasificados como importantes/urgentes (excluyendo promocionales).
+    Si se proporciona target_date, filtra por ese día; si no, devuelve los más recientes.
+    """
+    conditions = [
+        EmailLog.is_important == True,
+        EmailLog.is_promotional == False
+    ]
+    if target_date:
+        start_dt = datetime.combine(target_date, datetime.min.time())
+        end_dt = datetime.combine(target_date, datetime.max.time())
+        conditions.extend([
+            EmailLog.received_at >= start_dt,
+            EmailLog.received_at <= end_dt
+        ])
+
+    stmt = (
+        select(EmailLog)
+        .where(and_(*conditions))
+        .order_by(EmailLog.received_at.desc())
+        .limit(limit)
+    )
+    res = await db.execute(stmt)
+    return list(res.scalars().all())
+
+
+async def get_recent_emails(
+    db: AsyncSession,
+    target_date: Optional[date] = None,
+    limit: int = 10,
+    include_promotional: bool = False
+) -> List[EmailLog]:
+    """
+    Recupera los correos más recientes registrados en la base de datos.
+    Permite filtrar por fecha y excluir promocionales/spam (por defecto excluidos).
+    """
+    conditions = []
+    if not include_promotional:
+        conditions.append(EmailLog.is_promotional == False)
+
+    if target_date:
+        start_dt = datetime.combine(target_date, datetime.min.time())
+        end_dt = datetime.combine(target_date, datetime.max.time())
+        conditions.extend([
+            EmailLog.received_at >= start_dt,
+            EmailLog.received_at <= end_dt
+        ])
+
+    stmt = select(EmailLog)
+    if conditions:
+        stmt = stmt.where(and_(*conditions))
+
+    stmt = stmt.order_by(EmailLog.received_at.desc()).limit(limit)
+    res = await db.execute(stmt)
+    return list(res.scalars().all())
+
+
+
+async def mark_email_user_corrected(
+    db: AsyncSession,
+    email_log_id: int,
+    was_important: bool
+) -> Optional[EmailLog]:
+    """
+    Registra la corrección del usuario sobre la clasificación de un correo.
+    Actualiza el campo user_corrected para usarlo como few-shot en el LLM.
+
+    Args:
+        db: Sesión de base de datos asíncrona.
+        email_log_id: ID del EmailLog a corregir.
+        was_important: True si el usuario confirma que era importante,
+                       False si indica que NO era importante.
+
+    Returns:
+        El EmailLog actualizado, o None si no se encuentra.
+    """
+    stmt = select(EmailLog).where(EmailLog.id == email_log_id)
+    res = await db.execute(stmt)
+    email_log = res.scalar_one_or_none()
+    if email_log:
+        email_log.user_corrected = was_important
+        await db.commit()
+        await db.refresh(email_log)
+    return email_log
+
+
+async def get_recent_user_corrections(
+    db: AsyncSession,
+    limit: int = 10
+) -> List[dict]:
+    """
+    Recupera las últimas correcciones del usuario para usarlas como few-shot
+    en el prompt del LLM (Capa 4). Solo retorna registros con user_corrected != None.
+
+    Args:
+        db: Sesión de base de datos asíncrona.
+        limit: Número máximo de correcciones a recuperar.
+
+    Returns:
+        Lista de dicts con 'sender', 'subject', 'was_important'.
+    """
+    stmt = (
+        select(EmailLog)
+        .where(EmailLog.user_corrected.isnot(None))
+        .order_by(EmailLog.created_at.desc())
+        .limit(limit)
+    )
+    res = await db.execute(stmt)
+    rows = res.scalars().all()
+    return [
+        {
+            "sender": row.sender,
+            "subject": row.subject,
+            "was_important": row.user_corrected
+        }
+        for row in rows
+    ]
